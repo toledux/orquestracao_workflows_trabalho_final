@@ -1,0 +1,103 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: wb_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-warehouse}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-warehouse}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  prefect-server:
+    image: prefecthq/prefect:3.2.15-python3.11
+    container_name: wb_prefect_server
+    command: ["prefect", "server", "start", "--host", "0.0.0.0", "--port", "4200"]
+    environment:
+      PREFECT_SERVER_DATABASE_CONNECTION_URL: >-
+        postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/prefect
+      PREFECT_SERVER_API_HOST: 0.0.0.0
+      PREFECT_SERVER_UI_API_URL: http://localhost:4200/api
+    ports:
+      - "4200:4200"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4200/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  prefect-init:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: wb_prefect_init
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        prefect work-pool create "${PREFECT_WORK_POOL:-worldbank_work_pool}" --type process || true
+        python /app/deploy.py
+        if [ "${RUN_ON_START:-true}" = "true" ]; then
+          prefect deployment run "worldbank-macro-pipeline/worldbank-daily-deployment" || true
+        fi
+    environment:
+      PREFECT_API_URL: http://prefect-server:4200/api
+      PREFECT_WORK_POOL: ${PREFECT_WORK_POOL:-worldbank_work_pool}
+      FLOW_CRON: ${FLOW_CRON:-0 6 * * *}
+      FLOW_TIMEZONE: ${FLOW_TIMEZONE:-America/Sao_Paulo}
+      RUN_ON_START: ${RUN_ON_START:-true}
+      PYTHONPATH: /app
+    volumes:
+      - .:/app
+    depends_on:
+      prefect-server:
+        condition: service_healthy
+    restart: "no"
+
+  prefect-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: wb_prefect_worker
+    command: ["prefect", "worker", "start", "--pool", "${PREFECT_WORK_POOL:-worldbank_work_pool}"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-warehouse}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      PREFECT_API_URL: http://prefect-server:4200/api
+      PREFECT_WORK_POOL: ${PREFECT_WORK_POOL:-worldbank_work_pool}
+      WB_COUNTRIES: ${WB_COUNTRIES:-BRA;ARG;CHL;COL;MEX;PER}
+      WB_INDICATORS: ${WB_INDICATORS:-NY.GDP.MKTP.CD;SP.POP.TOTL;FP.CPI.TOTL.ZG;SL.UEM.TOTL.ZS;NY.GDP.PCAP.CD}
+      WB_DATE_RANGE: ${WB_DATE_RANGE:-2015:2024}
+      FLOW_CRON: ${FLOW_CRON:-0 6 * * *}
+      FLOW_TIMEZONE: ${FLOW_TIMEZONE:-America/Sao_Paulo}
+      PYTHONPATH: /app
+    volumes:
+      - .:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      prefect-server:
+        condition: service_healthy
+      prefect-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

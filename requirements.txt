@@ -1,0 +1,4 @@
+prefect==3.2.15
+psycopg2-binary==2.9.10
+pandas==2.2.3
+requests==2.32.3
