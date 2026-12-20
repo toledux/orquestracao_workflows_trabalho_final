@@ -10,7 +10,7 @@ Análises macroeconômicas comparativas entre países dependem de séries histó
 
 * **Países analisados (6):** Brasil (`BRA`), Argentina (`ARG`), Chile (`CHL`), Colômbia (`COL`), México (`MEX`) e Peru (`PER`).
 
-* **Janela padrão:** `2015:2024`.
+* **Janela padrão:** `2016:2025`.
 
 ### Legenda dos indicadores consultados
 
@@ -21,8 +21,6 @@ Análises macroeconômicas comparativas entre países dependem de séries histó
 | `NY.GDP.PCAP.CD` | **PIB per capita** | US\$ correntes | Volume | **Percentual (`yoy_change_pct`)** | 
 | `FP.CPI.TOTL.ZG` | **Inflação** (IPC / variação anual) | % ao ano | Taxa | **Pontos percentuais (`yoy_change_pp`)** | 
 | `SL.UEM.TOTL.ZS` | **Desemprego** (% da força de trabalho) | % | Taxa | **Pontos percentuais (`yoy_change_pp`)** | 
-
-
 
 ### Desafios técnicos resolvidos
 
@@ -39,20 +37,18 @@ Toda a lógica do pipeline fica concentrada em `pipeline_medalhao.py`, usando o 
 | Artefato | Descrição | 
 | ----- | ----- | 
 | `Dockerfile.worker` | Imagem baseada em `prefecthq/prefect:3.2.15-python3.11` usada por `prefect-init` e `prefect-worker`. | 
-| `docker-compose.yml` | Sobe `postgres`, `prefect-server`, `prefect-init` e `prefect-worker`. | 
+| `docker-compose.yml` | Sobe `postgres`, `prefect-server`, `prefect-init` e `prefect-worker` com healthchecks, volumes e variáveis de ambiente. | 
 | `deploy.py` | Registra no Prefect os 4 deployments no work pool `worldbank_work_pool`. | 
 | `config.py` | Centraliza variáveis de ambiente (PostgreSQL, World Bank API e cron). | 
 | `pipeline_medalhao.py` | Contém as 3 camadas (`bronze_flow`, `silver_flow`, `gold_flow`), o orquestrador (`worldbank_pipeline`) e o hook `on_failure`. | 
 | `scripts/init_db.sql` | Cria o banco `prefect` e as tabelas do warehouse (`bronze_*`, `silver_*`, `gold_*`, `pipeline_audit_log`). | 
 | `scripts/verify_idempotency.sh` | Comprova idempotência (2× janela cheia + janela parcial preservando YoY). | 
 
-
-
 ### Deployments criados automaticamente (`deploy.py`)
 
 Não é necessário criar *Blocks* ou *Automations* manualmente na UI:
 
-* **`worldbank-daily-deployment`** (`worldbank_pipeline`): agendado diariamente às `06:00` (`America/Sao_Paulo`), roda Bronze → Silver → Gold.
+* **`worldbank-daily-deployment`** (`worldbank_pipeline`): agendado para rodar mensalmente no dia 15 às `06:00` (`America/Sao_Paulo`) quando `FLOW_CRON="0 6 15 * *"` está configurado, executando Bronze → Silver → Gold.
 
 * **`worldbank-bronze-deployment`** (`bronze_flow`): ingestão bruta na Bronze.
 
@@ -78,29 +74,35 @@ Não é necessário criar *Blocks* ou *Automations* manualmente na UI:
 
 ## 4. Instruções de Execução (do zero)
 
-```
+```bash
 docker compose up -d --build
-
 ```
 
 Ao subir:
 
-1. `wb_postgres` cria os bancos `prefect` e `warehouse`.
+1. `wb_postgres` (`postgres:16-alpine`) cria os bancos `prefect` e `warehouse` via `scripts/init_db.sql` e expõe a porta `5433` no host mapeada para `5432` no container.
 
-2. `wb_prefect_server` inicia a UI/API na porta `4200`.
+2. `wb_prefect_server` inicia a UI/API na porta `4200` após o healthcheck do PostgreSQL.
 
-3. `wb_prefect_init` cria o work pool `worldbank_work_pool`, roda `deploy.py` e dispara uma carga inicial (`RUN_ON_START=true`), encerrando com `Exited (0)`.
+3. `wb_prefect_init` cria o work pool `worldbank_work_pool` (`|| true`), roda `deploy.py` e, quando `RUN_ON_START=true`, dispara `prefect deployment run "worldbank-macro-pipeline/worldbank-daily-deployment"` (`|| true`), encerrando com `restart: "no"`.
 
-4. `wb_prefect_worker` executa imediatamente a carga inicial e os próximos agendamentos.
+4. `wb_prefect_worker` aguarda o término com sucesso do `prefect-init` (`service_completed_successfully`) e passa a executar os deployments na fila.
 
 * **UI do Prefect:** http://localhost:4200
 
-* **PostgreSQL:** `localhost:5432` (banco `warehouse`, usuário `postgres`, senha `postgres`)
-  *(Caso haja um PostgreSQL nativo ocupando a porta `5432` no Windows, ajuste o mapeamento de portas no `docker-compose.yml` para `5433:5432` e conecte o DBeaver na porta `5433`.)*
+* **PostgreSQL (host / DBeaver):** `localhost:5433` (mapeado para `5432` dentro da rede do Compose; banco `warehouse`, usuário `postgres`, senha `postgres`).
+
+### Detalhes do `docker-compose.yml`
+
+* **Ordem de inicialização e saúde:** `postgres` (`pg_isready`) → `prefect-server` (`/api/health`) → `prefect-init` (`service_completed_successfully`) → `prefect-worker`.
+
+* **Variáveis de domínio no worker:** `WB_COUNTRIES`, `WB_INDICATORS`, `WB_DATE_RANGE`, `FLOW_CRON` e `FLOW_TIMEZONE` são repassadas ao `prefect-worker` (com fallback `0 6 * * *` no Compose caso não venham do `.env` — mantenha `FLOW_CRON="0 6 15 * *"` no `.env` para refletir a periodicidade mensal).
+
+* **Persistência e desenvolvimento:** volume nomeado `postgres_data` para os dados do banco e bind mount `.:/app` em `prefect-init` e `prefect-worker`.
 
 ### Comandos úteis
 
-```
+```bash
 # Ver logs do worker e da inicialização
 docker compose logs -f prefect-worker
 docker compose logs prefect-init
@@ -113,7 +115,6 @@ bash scripts/verify_idempotency.sh 2015:2024
 
 # Testar resiliência (simula falha para acionar retries, on_failure e auditoria FAILED)
 docker compose exec prefect-worker python /app/pipeline_medalhao.py --date-range 2015:2024 --simulate-failure
-
 ```
 
 ## 5. Decisões Técnicas Relevantes
@@ -124,10 +125,10 @@ docker compose exec prefect-worker python /app/pipeline_medalhao.py --date-range
 
 * **Detecção de erro HTTP 200 e paginação:** a validação do payload transforma erros da World Bank API em exceções para acionar retries; a extração percorre todas as páginas automaticamente.
 
-* **Camadas desacopladas no PostgreSQL:** a Silver lê da Bronze e a Gold lê **todo o histórico da Silver**. Assim, rodar apenas `--date-range 2024:2024` mantém o contexto de `2023` e **não** apaga o cálculo de YoY.
+* **Camadas desacopladas no PostgreSQL:** a Silver lê da Bronze e a Gold lê **todo o histórico da Silver**. Assim, rodar apenas `--date-range 2025:2025` mantém o contexto de `2023` e **não** apaga o cálculo de YoY.
 
 * **Idempotência:** todas as tabelas usam chave primária natural + `INSERT ... ON CONFLICT DO UPDATE`.
 
 * **Resiliência e auditoria:** `retries=3` com backoff `[5, 10, 15]` segundos na Bronze, hook `on_failure` usando `flow_run_logger` e registro de `SUCCESS` e `FAILED` em `pipeline_audit_log`.
 
-* **Fuso explícito:** cron `0 6 15 * *` em `America/Sao_Paulo` (06:00 BRT todos os dias 15 de cada mês).
+* **Fuso explícito:** cron `0 6 15 * *` em `America/Sao_Paulo` (06:00 BRT todos os dias 15 de cada mês), com atenção ao fallback do Compose caso `.env` não seja carregado.
